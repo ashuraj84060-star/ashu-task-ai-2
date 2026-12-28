@@ -1,11 +1,69 @@
 import streamlit as st
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+
 from automation.lead_store import init_db, add_lead, list_leads, create_campaign, list_campaigns
 from automation.outreach_writer import generate_outreach
+from automation.gmail_client import (
+    get_authorization_url,
+    exchange_authorization_code,
+    create_gmail_draft,
+)
 
 st.set_page_config(page_title="Ashu Task AI 2.0", page_icon="🚀", layout="wide")
 init_db()
 st.title("🚀 Ashu Task AI 2.0")
-st.caption("Lead research • Outreach drafts • Campaign management")
+st.caption("Lead research • AI outreach • Gmail drafts • Campaign management")
+
+def get_secret(section, key, default=""):
+    try:
+        return st.secrets[section][key]
+    except Exception:
+        return default
+
+def gmail_settings():
+    try:
+        cfg = st.secrets["gmail"]
+        return cfg["client_id"], cfg["client_secret"], cfg["redirect_uri"]
+    except Exception:
+        return None
+
+def current_gmail_credentials():
+    info = st.session_state.get("gmail_credentials")
+    if not info:
+        return None
+    credentials = Credentials.from_authorized_user_info(info, ["https://www.googleapis.com/auth/gmail.compose"])
+    if credentials.expired and credentials.refresh_token:
+        credentials.refresh(Request())
+        st.session_state.gmail_credentials = {
+            "token": credentials.token,
+            "refresh_token": credentials.refresh_token,
+            "token_uri": credentials.token_uri,
+            "client_id": credentials.client_id,
+            "client_secret": credentials.client_secret,
+            "scopes": list(credentials.scopes or []),
+        }
+    return credentials if credentials.valid else None
+
+# Complete the Gmail OAuth callback after Google redirects back to this app.
+if "code" in st.query_params and st.session_state.get("gmail_oauth_state"):
+    try:
+        settings = gmail_settings()
+        if settings:
+            creds = exchange_authorization_code(*settings, st.query_params["code"], st.session_state.gmail_oauth_state)
+            st.session_state.gmail_credentials = {
+                "token": creds.token,
+                "refresh_token": creds.refresh_token,
+                "token_uri": creds.token_uri,
+                "client_id": creds.client_id,
+                "client_secret": creds.client_secret,
+                "scopes": list(creds.scopes or []),
+            }
+            st.session_state.pop("gmail_oauth_state", None)
+            st.query_params.clear()
+            st.success("Gmail connected. You can now save outreach emails as drafts.")
+    except Exception as exc:
+        st.error(f"Gmail connection failed: {exc}")
 
 pages = ["Overview", "Lead Finder", "Lead Database", "Outreach Writer", "Campaigns", "Settings"]
 page = st.sidebar.radio("Navigation", pages)
@@ -16,8 +74,8 @@ if page == "Overview":
     a, b, c = st.columns(3)
     a.metric("Saved leads", len(leads))
     b.metric("Campaigns", len(campaigns))
-    c.metric("Email sending", "Approval required")
-    st.info("Start by adding verified leads, then create personalized outreach drafts.")
+    c.metric("Gmail", "Connected" if current_gmail_credentials() else "Not connected")
+    st.info("Add verified leads, create personalized outreach, then save reviewed messages to Gmail Drafts.")
     st.subheader("Recent leads")
     st.dataframe(leads[:10], use_container_width=True)
 
@@ -57,11 +115,32 @@ elif page == "Outreach Writer":
         lead = options[selected]
         offer = st.text_input("What are you offering?")
         context = st.text_area("Relevant context / value proposition")
-        if st.button("Generate draft"):
-            subject, body = generate_outreach(lead, offer, context)
-            st.text_input("Subject", value=subject)
-            st.text_area("Email body", value=body, height=260)
-            st.warning("Draft only. Sending is not enabled until Gmail OAuth is configured and you explicitly approve each send.")
+        api_key = get_secret("openai", "api_key") or get_secret("OPENAI_API_KEY", "api_key")
+        if st.button("Generate AI draft", type="primary"):
+            try:
+                subject, body = generate_outreach(lead, offer, context, api_key=api_key or None)
+                st.session_state.generated_subject = subject
+                st.session_state.generated_body = body
+                if not api_key:
+                    st.info("OpenAI key is not configured yet, so the built-in fallback template was used.")
+            except Exception as exc:
+                st.error(str(exc))
+        if "generated_subject" in st.session_state:
+            subject = st.text_input("Email subject", key="generated_subject")
+            body = st.text_area("Email body — review and edit", key="generated_body", height=260)
+            st.caption("This creates a Gmail draft only. It does not send the email.")
+            credentials = current_gmail_credentials()
+            if not credentials:
+                st.warning("Connect Gmail from Settings before saving drafts.")
+            elif not lead.get("email"):
+                st.warning("This lead has no verified email address. Add one in Lead Finder / Lead Database first.")
+            elif st.button("Save to Gmail Drafts"):
+                try:
+                    draft = create_gmail_draft(credentials, lead["email"], subject, body)
+                    st.success("Draft saved in Gmail.")
+                    st.link_button("Open Gmail Drafts", "https://mail.google.com/mail/u/0/#drafts")
+                except Exception as exc:
+                    st.error(f"Could not create Gmail draft: {exc}")
 
 elif page == "Campaigns":
     st.subheader("Campaign Manager")
@@ -79,10 +158,28 @@ elif page == "Campaigns":
 
 else:
     st.subheader("Settings & integrations")
-    st.markdown("""
-- Configure secrets in `.streamlit/secrets.toml` (never commit this file).
-- Gmail integration requires OAuth credentials and explicit send approval.
-- AI generation can be enabled by adding an API key in Streamlit secrets.
-- Scheduled research can be configured through GitHub Actions after deployment.
-""")
-    st.code("OPENAI_API_KEY = 'your-key'\n[GMAIL]\nCLIENT_ID = '...'\nCLIENT_SECRET = '...' ", language="toml")
+    st.markdown("### OpenAI")
+    st.write("Add your OpenAI API key to Streamlit Cloud secrets to enable AI-generated outreach.")
+    st.code('[openai]\napi_key = "YOUR_OPENAI_API_KEY"', language="toml")
+    st.markdown("### Gmail")
+    settings = gmail_settings()
+    credentials = current_gmail_credentials()
+    if credentials:
+        st.success("Gmail is connected for draft creation.")
+        if st.button("Disconnect Gmail from this app"):
+            st.session_state.pop("gmail_credentials", None)
+            st.rerun()
+    elif not settings:
+        st.warning("Gmail OAuth credentials are not configured in Streamlit Cloud secrets yet.")
+    else:
+        st.write("Connect your Gmail account. Google will ask you to authorize draft creation.")
+        if st.button("Connect Gmail", type="primary"):
+            try:
+                url, state = get_authorization_url(*settings)
+                st.session_state.gmail_oauth_state = state
+                st.link_button("Continue to Google", url)
+            except Exception as exc:
+                st.error(f"Could not start Gmail OAuth: {exc}")
+    st.markdown("### Streamlit Cloud secrets")
+    st.code('[openai]\napi_key = "YOUR_OPENAI_API_KEY"\n\n[gmail]\nclient_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID"\nclient_secret = "YOUR_GOOGLE_OAUTH_CLIENT_SECRET"\nredirect_uri = "https://ashu-task-ai-2.streamlit.app/"', language="toml")
+    st.caption("Never paste API keys or OAuth secrets into chat or commit them to GitHub. Gmail permission is limited to creating drafts; this app does not send mail.")
