@@ -13,13 +13,8 @@ from automation.gmail_client import (
 st.set_page_config(page_title="Ashu Task AI 2.0", page_icon="🚀", layout="wide")
 init_db()
 st.title("🚀 Ashu Task AI 2.0")
-st.caption("Lead research • AI outreach • Gmail drafts • Campaign management")
+st.caption("Lead research • Local AI outreach • Gmail drafts • Campaign management")
 
-def get_secret(section, key, default=""):
-    try:
-        return st.secrets[section][key]
-    except Exception:
-        return default
 
 def gmail_settings():
     try:
@@ -27,6 +22,18 @@ def gmail_settings():
         return cfg["client_id"], cfg["client_secret"], cfg["redirect_uri"]
     except Exception:
         return None
+
+
+def ollama_settings():
+    try:
+        cfg = st.secrets["ollama"]
+        return (
+            cfg.get("base_url", "http://localhost:11434").rstrip("/"),
+            cfg.get("model", "qwen2.5:3b"),
+        )
+    except Exception:
+        return "http://localhost:11434", "qwen2.5:3b"
+
 
 def current_gmail_credentials():
     info = st.session_state.get("gmail_credentials")
@@ -44,6 +51,7 @@ def current_gmail_credentials():
             "scopes": list(credentials.scopes or []),
         }
     return credentials if credentials.valid else None
+
 
 # Complete the Gmail OAuth callback after Google redirects back to this app.
 if "code" in st.query_params and st.session_state.get("gmail_oauth_state"):
@@ -75,7 +83,7 @@ if page == "Overview":
     a.metric("Saved leads", len(leads))
     b.metric("Campaigns", len(campaigns))
     c.metric("Gmail", "Connected" if current_gmail_credentials() else "Not connected")
-    st.info("Add verified leads, create personalized outreach, then save reviewed messages to Gmail Drafts.")
+    st.info("Add verified leads, create personalized outreach with your local Ollama model, then save reviewed messages to Gmail Drafts.")
     st.subheader("Recent leads")
     st.dataframe(leads[:10], use_container_width=True)
 
@@ -105,7 +113,7 @@ elif page == "Lead Database":
         st.info("No leads saved yet.")
 
 elif page == "Outreach Writer":
-    st.subheader("AI Outreach Writer")
+    st.subheader("Local AI Outreach Writer")
     leads = list_leads()
     if not leads:
         st.info("Add a lead first.")
@@ -115,16 +123,18 @@ elif page == "Outreach Writer":
         lead = options[selected]
         offer = st.text_input("What are you offering?")
         context = st.text_area("Relevant context / value proposition")
-        api_key = get_secret("openai", "api_key") or get_secret("OPENAI_API_KEY", "api_key")
+        ollama_url, ollama_model = ollama_settings()
+        st.caption(f"AI provider: Ollama on {ollama_url} • Model: {ollama_model}")
         if st.button("Generate AI draft", type="primary"):
             try:
-                subject, body = generate_outreach(lead, offer, context, api_key=api_key or None)
+                subject, body = generate_outreach(
+                    lead, offer, context, ollama_url=ollama_url, model=ollama_model
+                )
                 st.session_state.generated_subject = subject
                 st.session_state.generated_body = body
-                if not api_key:
-                    st.info("OpenAI key is not configured yet, so the built-in fallback template was used.")
             except Exception as exc:
-                st.error(str(exc))
+                st.error(f"Local AI could not generate the draft: {exc}")
+                st.info("Make sure Ollama is running on this same computer and that the selected model is installed.")
         if "generated_subject" in st.session_state:
             subject = st.text_input("Email subject", key="generated_subject")
             body = st.text_area("Email body — review and edit", key="generated_body", height=260)
@@ -136,7 +146,7 @@ elif page == "Outreach Writer":
                 st.warning("This lead has no verified email address. Add one in Lead Finder / Lead Database first.")
             elif st.button("Save to Gmail Drafts"):
                 try:
-                    draft = create_gmail_draft(credentials, lead["email"], subject, body)
+                    create_gmail_draft(credentials, lead["email"], subject, body)
                     st.success("Draft saved in Gmail.")
                     st.link_button("Open Gmail Drafts", "https://mail.google.com/mail/u/0/#drafts")
                 except Exception as exc:
@@ -158,9 +168,14 @@ elif page == "Campaigns":
 
 else:
     st.subheader("Settings & integrations")
-    st.markdown("### OpenAI")
-    st.write("Add your OpenAI API key to Streamlit Cloud secrets to enable AI-generated outreach.")
-    st.code('[openai]\napi_key = "YOUR_OPENAI_API_KEY"', language="toml")
+    st.markdown("### Local AI — Ollama")
+    ollama_url, ollama_model = ollama_settings()
+    st.success(f"Configured provider: Ollama • {ollama_model}")
+    st.write("The local app uses Ollama running on this same Windows computer. No AI API key or paid AI plan is required.")
+    st.code('ollama run qwen2.5:3b\nollama list', language="bash")
+    st.caption(f"Ollama API address: {ollama_url}")
+    st.warning("Important: localhost means the computer running this Streamlit app. On Streamlit Cloud, localhost is the cloud server, not your PC. Run this app locally on Windows to use your PC's Ollama.")
+
     st.markdown("### Gmail")
     settings = gmail_settings()
     credentials = current_gmail_credentials()
@@ -170,7 +185,7 @@ else:
             st.session_state.pop("gmail_credentials", None)
             st.rerun()
     elif not settings:
-        st.warning("Gmail OAuth credentials are not configured in Streamlit Cloud secrets yet.")
+        st.warning("Gmail OAuth credentials are not configured in Streamlit secrets yet.")
     else:
         st.write("Connect your Gmail account. Google will ask you to authorize draft creation.")
         if st.button("Connect Gmail", type="primary"):
@@ -180,6 +195,7 @@ else:
                 st.link_button("Continue to Google", url)
             except Exception as exc:
                 st.error(f"Could not start Gmail OAuth: {exc}")
-    st.markdown("### Streamlit Cloud secrets")
-    st.code('[openai]\napi_key = "YOUR_OPENAI_API_KEY"\n\n[gmail]\nclient_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID"\nclient_secret = "YOUR_GOOGLE_OAUTH_CLIENT_SECRET"\nredirect_uri = "https://ashu-task-ai-2.streamlit.app/"', language="toml")
-    st.caption("Never paste API keys or OAuth secrets into chat or commit them to GitHub. Gmail permission is limited to creating drafts; this app does not send mail.")
+
+    st.markdown("### Optional Ollama configuration")
+    st.code('[ollama]\nbase_url = "http://localhost:11434"\nmodel = "qwen2.5:3b"', language="toml")
+    st.caption("Never paste secrets into chat or commit them to GitHub. Gmail permission is limited to creating drafts; this app does not send mail.")
